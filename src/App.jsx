@@ -41,6 +41,17 @@ const db = getFirestore(app);
 const googleProvider = new GoogleAuthProvider();
 const APP_ID = 'buahsegar-mobile-v1';
 const UNIT_OPTIONS = ['kg', 'pack', '500gr', 'pcs', 'box', 'ikat'];
+const OPEX_CATEGORIES = [
+  'Plastik / Kemasan',
+  'Mika / Box / Wadah',
+  'Pita / Dekorasi / Kartu Ucapan',
+  'Ongkir / Pengiriman',
+  'Bensin / Transport',
+  'Listrik / Air / Internet',
+  'Gaji / Upah',
+  'Sewa Tempat',
+  'Iklan / Promosi'
+];
 
 // ============================================================================
 // 2. HELPER TANGGAL, FORMAT RUPIAH, KONVERSI GRAM & FILTER PERIODE
@@ -63,6 +74,12 @@ const nrm = (s) => (s || '').trim().toLowerCase();
 
 function formatRp(num) {
   return 'Rp ' + Math.round(Number(num || 0)).toLocaleString('id-ID');
+}
+
+function computeDiscount(gross, type, value) {
+  const v = Number(value) || 0;
+  const raw = type === 'pct' ? Math.round((gross * Math.min(Math.max(v, 0), 100)) / 100) : Math.round(v);
+  return Math.max(0, Math.min(raw, gross));
 }
 
 function formatWeightDetail(qty, unit) {
@@ -322,6 +339,8 @@ export default function App() {
   const [singleOrderItems, setSingleOrderItems] = useState([]);
   const [selectedBundleId, setSelectedBundleId] = useState('');
   const [bundleOrderQty, setBundleOrderQty] = useState(1);
+  const [orderDiscountType, setOrderDiscountType] = useState('rp'); // 'rp' | 'pct'
+  const [orderDiscountValue, setOrderDiscountValue] = useState('');
 
   // Modal Selesaikan Order + Metode Bayar (Transfer / Cash)
   const [completeOrderTarget, setCompleteOrderTarget] = useState(null);
@@ -332,7 +351,7 @@ export default function App() {
   const [bankForm, setBankForm] = useState({ bank: '', number: '', holder: '' });
 
   const [financeModalOpen, setFinanceModalOpen] = useState(false);
-  const [financeForm, setFinanceForm] = useState({ id: '', type: 'opex', date: getTodayDateStr(), desc: '', amount: '', payMethod: 'cash' });
+  const [financeForm, setFinanceForm] = useState({ id: '', type: 'opex', date: getTodayDateStr(), desc: '', amount: '', payMethod: 'cash', category: OPEX_CATEGORIES[0], customCategory: '', note: '' });
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
 
@@ -515,11 +534,17 @@ export default function App() {
         const items = patchItems(o.items);
         const totalCost = items.reduce((s, it) => s + Number(it.qty || 0) * Number(it.buyPrice || 0), 0);
         const patch = { items, totalCost };
-        // Order satuan tanpa harga custom: total jual ikut harga jual terbaru
+        // Order satuan tanpa harga custom: harga jual & diskon ikut harga jual terbaru
         if (o.orderType !== 'bundle') {
           const oldBase = (o.items || []).reduce((s, it) => s + Number(it.qty || 0) * Number(it.sellPrice || 0), 0);
-          const newBase = items.reduce((s, it) => s + Number(it.qty || 0) * Number(it.sellPrice || 0), 0);
-          if (Math.abs(Number(o.totalSell || 0) - oldBase) < 1) patch.totalSell = newBase;
+          const newBase = Math.round(items.reduce((s, it) => s + Number(it.qty || 0) * Number(it.sellPrice || 0), 0));
+          const curGross = o.grossSell != null ? Number(o.grossSell) : Number(o.totalSell || 0);
+          if (Math.abs(curGross - Math.round(oldBase)) < 1) {
+            const d = computeDiscount(newBase, o.discountType, o.discountValue);
+            patch.grossSell = newBase;
+            patch.discount = d;
+            patch.totalSell = newBase - d;
+          }
         }
         batch.update(storeDoc('orders', o.id), patch);
       });
@@ -717,7 +742,7 @@ export default function App() {
     metrics.shoppingList.forEach((item) => {
       const fruit = fruits.find((f) => f.id === item.fruitId);
       if (fruit) {
-        const qty = fruit.unit === 'kg' ? Number(item.deficit.toFixed(2)) : Math.ceil(item.deficit);
+        const qty = fruit.unit === 'kg' ? Math.ceil(item.deficit * 1000) / 1000 : Math.ceil(item.deficit);
         batch.update(storeDoc('fruits', fruit.id), {
           stock: Number((Number(fruit.stock) + qty).toFixed(3))
         });
@@ -786,7 +811,7 @@ export default function App() {
     if (!user) return;
     const batch = writeBatch(db);
     const id = fruitForm.id || uid('f');
-    const newStock = Math.max(0, Number(fruitForm.stock) || 0);
+    const newStock = r3(Math.max(0, Number(fruitForm.stock) || 0));
     const newBuyPrice = Number(fruitForm.buyPrice) || 0;
     const newSellPrice = Number(fruitForm.sellPrice) || 0;
     const cleanName = fruitForm.name.trim();
@@ -1048,7 +1073,7 @@ export default function App() {
     const fruit = fruits.find((f) => f.id === outStockForm.fruitId);
     if (!fruit) return;
 
-    const qty = Number(outStockForm.qty) || 0;
+    const qty = r3(Number(outStockForm.qty) || 0);
     if (qty <= 0) return showToast('Jumlah pengeluaran stok harus lebih dari 0.');
     if (qty > Number(fruit.stock)) {
       return showToast(`Stok ${fruit.name} tidak cukup (tersisa ${fruit.stock} ${fruit.unit}).`);
@@ -1125,7 +1150,7 @@ export default function App() {
     };
 
     bulkRows.forEach((r) => {
-      const qty = Number(r.qty) || 0;
+      const qty = r3(Number(r.qty) || 0);
       const buyPrice = Number(r.buyPrice) || 0;
       if (qty <= 0) return;
 
@@ -1270,6 +1295,8 @@ export default function App() {
     setOrderCustomer('');
     setOrderStatus('confirmed');
     setOrderCustomSell('');
+    setOrderDiscountType('rp');
+    setOrderDiscountValue('');
     setOrderNotes('');
     setEditingOrderId('');
     setOrderSheetOpen(true);
@@ -1290,10 +1317,12 @@ export default function App() {
         (s, it) => s + Number(it.qty || 0) * Number(it.sellPrice || 0),
         0
       );
-      const finalSell = orderCustomSell !== '' ? Number(orderCustomSell) : baseSell;
-      return { totalCost, finalSell, profit: finalSell - totalCost };
+      const grossSell = orderCustomSell !== '' ? Number(orderCustomSell) : Math.round(baseSell);
+      const discount = computeDiscount(grossSell, orderDiscountType, orderDiscountValue);
+      const finalSell = grossSell - discount;
+      return { totalCost, grossSell, discount, finalSell, profit: finalSell - totalCost };
     } else {
-      if (!activeSelectedBundle) return { totalCost: 0, finalSell: 0, profit: 0 };
+      if (!activeSelectedBundle) return { totalCost: 0, grossSell: 0, discount: 0, finalSell: 0, profit: 0 };
       const mult = Number(bundleOrderQty) || 1;
       const unitCost = (activeSelectedBundle.items || []).reduce((s, it) => {
         const liveFruit = fruits.find((f) => f.id === it.fruitId);
@@ -1302,16 +1331,19 @@ export default function App() {
       }, 0);
       const totalCost = unitCost * mult;
       const baseSell = Number(activeSelectedBundle.sellPrice || 0) * mult;
-      const finalSell = orderCustomSell !== '' ? Number(orderCustomSell) : baseSell;
-      return { totalCost, finalSell, profit: finalSell - totalCost };
+      const grossSell = orderCustomSell !== '' ? Number(orderCustomSell) : Math.round(baseSell);
+      const discount = computeDiscount(grossSell, orderDiscountType, orderDiscountValue);
+      const finalSell = grossSell - discount;
+      return { totalCost, grossSell, discount, finalSell, profit: finalSell - totalCost };
     }
-  }, [orderMode, singleOrderItems, activeSelectedBundle, bundleOrderQty, orderCustomSell, fruits]);
+  }, [orderMode, singleOrderItems, activeSelectedBundle, bundleOrderQty, orderCustomSell, orderDiscountType, orderDiscountValue, fruits]);
 
   const openEditOrder = (o) => {
     if (o.status === 'completed') {
       return showToast('Order sudah selesai. Tekan "Batalkan Selesai" dulu jika ingin mengedit.');
     }
     const autoSummary = (items) => (items || []).map((i) => `${i.fruitName} ${i.qty} ${i.unit}`).join(', ');
+    const gross = o.grossSell != null ? Number(o.grossSell) : Number(o.totalSell);
     setEditingOrderId(o.id);
     setOrderCustomer(o.customer || '');
     setOrderStatus(o.status === 'request' ? 'request' : 'confirmed');
@@ -1328,7 +1360,7 @@ export default function App() {
       setBundleOrderQty(mult);
       setOrderNotes(userNotes);
       setSingleOrderItems([]);
-      setOrderCustomSell(Number(o.totalSell) === Number(bundle.sellPrice || 0) * mult ? '' : String(o.totalSell ?? ''));
+      setOrderCustomSell(gross === Number(bundle.sellPrice || 0) * mult ? '' : String(gross));
     } else {
       const items = (o.items || []).map((it) => ({ ...it }));
       const baseSell = items.reduce((s, it) => s + Number(it.qty || 0) * Number(it.sellPrice || 0), 0);
@@ -1337,8 +1369,10 @@ export default function App() {
       setSelectedBundleId(bundles[0] ? bundles[0].id : '');
       setBundleOrderQty(1);
       setOrderNotes(o.notes === autoSummary(items) ? '' : o.notes || '');
-      setOrderCustomSell(Number(o.totalSell) === baseSell ? '' : String(o.totalSell ?? ''));
+      setOrderCustomSell(gross === Math.round(baseSell) ? '' : String(gross));
     }
+    setOrderDiscountType(o.discountType === 'pct' ? 'pct' : 'rp');
+    setOrderDiscountValue(o.discountValue ? String(o.discountValue) : '');
     setOrderSheetOpen(true);
   };
 
@@ -1372,6 +1406,10 @@ export default function App() {
         items,
         totalCost: orderCalc.totalCost,
         totalSell: orderCalc.finalSell,
+        grossSell: orderCalc.grossSell,
+        discount: orderCalc.discount,
+        discountType: orderDiscountType,
+        discountValue: Number(orderDiscountValue) || 0,
         createdAt
       });
     } else {
@@ -1402,6 +1440,10 @@ export default function App() {
         items: expandedItems,
         totalCost: orderCalc.totalCost,
         totalSell: orderCalc.finalSell,
+        grossSell: orderCalc.grossSell,
+        discount: orderCalc.discount,
+        discountType: orderDiscountType,
+        discountValue: Number(orderDiscountValue) || 0,
         createdAt
       });
     }
@@ -1429,6 +1471,9 @@ export default function App() {
       `*Daftar Buah:*
 ${itemsText}`,
       o.notes ? `_Catatan: ${o.notes}_` : null,
+      Number(o.discount || 0) > 0
+        ? `Subtotal: ${formatRp(o.grossSell != null ? o.grossSell : Number(o.totalSell) + Number(o.discount))}\n*Diskon: -${formatRp(o.discount)}*`
+        : null,
       `*Total Pembayaran:*
 *${formatRp(o.totalSell)}*`,
       `Pembayaran bisa melalui Cash atau transfer ke rekening berikut:
@@ -1503,6 +1548,8 @@ ${banksText}`,
       deductions,
       desc: `Penjualan: ${o.customer} (${o.notes})`,
       amount: Number(o.totalSell),
+      grossSell: Number(o.grossSell != null ? o.grossSell : o.totalSell),
+      discount: Number(o.discount || 0),
       costAmount: actualTotalCost,
       createdAt: Date.now()
     });
@@ -1590,6 +1637,8 @@ ${banksText}`,
         items: o.items || [],
         desc: `Penjualan: ${o.customer} (${o.notes})`,
         amount: Number(o.totalSell),
+        grossSell: Number(o.grossSell != null ? o.grossSell : o.totalSell),
+        discount: Number(o.discount || 0),
         costAmount: Number(o.totalCost || 0),
         createdAt: Date.now()
       });
@@ -1620,7 +1669,10 @@ ${banksText}`,
       date: t.date || getTodayDateStr(),
       desc: t.desc || '',
       amount: t.amount || '',
-      payMethod: t.paymentMethod || 'cash'
+      payMethod: t.paymentMethod || 'cash',
+      category: t.category ? t.category : t.type === 'opex' ? '__custom' : OPEX_CATEGORIES[0],
+      customCategory: !t.category && t.type === 'opex' ? t.desc || '' : '',
+      note: t.note || ''
     });
     setFinanceModalOpen(true);
   };
@@ -1788,20 +1840,33 @@ ${banksText}`,
       const amount = lockAmount ? Number(orig.amount || 0) : Number(financeForm.amount) || 0;
       const batch = writeBatch(db);
 
+      const isOpex = type === 'opex';
+      let catLabel = '';
+      if (isOpex) {
+        catLabel = financeForm.category === '__custom' ? (financeForm.customCategory || '').trim() : financeForm.category;
+        if (!catLabel) return showToast('Pilih atau ketik keperluan biaya operasional.');
+      }
+      const noteTxt = (financeForm.note || '').trim();
       const patch = {
         date,
-        desc: financeForm.desc.trim(),
+        desc: isOpex ? catLabel + (noteTxt ? ' — ' + noteTxt : '') : financeForm.desc.trim(),
         amount
       };
+      if (isOpex) {
+        patch.category = catLabel;
+        patch.note = noteTxt;
+      }
       if (orig.paymentMethod !== 'inventory') patch.paymentMethod = financeForm.payMethod || 'cash';
 
       if (type === 'sale') {
         if (orig.paymentStatus === 'paid') patch.paidDate = date;
+        patch.grossSell = amount + Number(orig.discount || 0);
         batch.update(storeDoc('transactions', orig.id), patch);
         if (orig.orderId && orders.some((o) => o.id === orig.orderId)) {
           // Nominal/tanggal/metode penjualan ikut mengubah order terkait
           batch.update(storeDoc('orders', orig.orderId), {
             totalSell: amount,
+            grossSell: amount + Number(orig.discount || 0),
             completedDate: date,
             ...(orig.paymentStatus === 'paid' ? { paymentMethod: patch.paymentMethod, paidDate: date } : {})
           });
@@ -1816,12 +1881,22 @@ ${banksText}`,
     } else {
       const type = financeForm.type === 'capital' ? 'capital' : 'opex';
       const id = uid('t');
+      let extra = {};
+      let descFinal = financeForm.desc.trim();
+      if (type === 'opex') {
+        const catLabel = financeForm.category === '__custom' ? (financeForm.customCategory || '').trim() : financeForm.category;
+        if (!catLabel) return showToast('Pilih atau ketik keperluan biaya operasional.');
+        const noteTxt = (financeForm.note || '').trim();
+        descFinal = catLabel + (noteTxt ? ' — ' + noteTxt : '');
+        extra = { category: catLabel, note: noteTxt };
+      }
       await setDoc(storeDoc('transactions', id), {
         id,
         type,
         paymentMethod: financeForm.payMethod === 'cash' ? 'cash' : 'transfer',
         date,
-        desc: financeForm.desc.trim(),
+        desc: descFinal,
+        ...extra,
         amount: Number(financeForm.amount) || 0,
         createdAt: Date.now()
       });
@@ -1932,7 +2007,18 @@ ${banksText}`,
     const reval = list.filter((t) => t.type === 'revaluation').reduce((s, t) => s + Number(t.amount || 0), 0);
     const net = gross - opex - stockLoss + reval;
     const margin = rev > 0 ? Math.round((net / rev) * 100) : 0;
-    return { rev, hpp, gross, opex, stockLoss, reval, net, margin };
+    const discount = list.filter((t) => t.type === 'sale').reduce((s, t) => s + Number(t.discount || 0), 0);
+    const opexByCat = {};
+    list
+      .filter((t) => t.type === 'opex')
+      .forEach((t) => {
+        const k = t.category || 'Tanpa Kategori';
+        opexByCat[k] = (opexByCat[k] || 0) + Number(t.amount || 0);
+      });
+    const opexRows = Object.entries(opexByCat)
+      .map(([name, amount]) => ({ name, amount }))
+      .sort((a, b) => b.amount - a.amount);
+    return { rev, hpp, gross, opex, stockLoss, reval, net, margin, discount, opexRows };
   }, [transactions, financePeriods.pnl]);
 
   const balanceData = useMemo(() => {
@@ -2029,6 +2115,17 @@ ${banksText}`,
       ),
     [transactions]
   );
+
+  // Pilihan keperluan biaya operasional: bawaan + keperluan manual yang pernah diketik
+  const opexCategoryOptions = useMemo(() => {
+    const extras = [];
+    transactions.forEach((t) => {
+      if (t.type === 'opex' && t.category && !OPEX_CATEGORIES.includes(t.category) && !extras.includes(t.category)) {
+        extras.push(t.category);
+      }
+    });
+    return [...OPEX_CATEGORIES, ...extras];
+  }, [transactions]);
 
   const activeThemeVars = FRESH_MODES[colorMode] || FRESH_MODES.light;
   const financeAmountLocked =
@@ -2290,7 +2387,7 @@ ${banksText}`,
                         <button
                           onClick={() =>
                             item.fruitId &&
-                            adjustStock(item.fruitId, item.unit === 'kg' ? Number(item.deficit.toFixed(2)) : Math.ceil(item.deficit), true)
+                            adjustStock(item.fruitId, item.unit === 'kg' ? Math.ceil(item.deficit * 1000) / 1000 : Math.ceil(item.deficit), true)
                           }
                           style={{ backgroundColor: 'var(--accent)' }}
                           className="px-2.5 py-1.5 rounded-xl text-white text-[11px] font-bold shrink-0"
@@ -2698,6 +2795,9 @@ ${banksText}`,
                           <div>
                             <span style={{ color: 'var(--text-muted)' }} className="text-[10px] block">Modal / Jual</span>
                             <strong>{formatRp(o.totalCost)} / <span className="text-emerald-500">{formatRp(o.totalSell)}</span></strong>
+                            {Number(o.discount || 0) > 0 && (
+                              <span className="text-[10px] text-rose-500 font-semibold block">Sudah diskon -{formatRp(o.discount)}</span>
+                            )}
                           </div>
                           <div className="text-right">
                             <span style={{ color: 'var(--text-muted)' }} className="text-[10px] block">Est. Laba</span>
@@ -2866,7 +2966,7 @@ ${banksText}`,
                 </div>
                 <button
                   onClick={() => {
-                    setFinanceForm({ id: '', type: 'opex', date: getTodayDateStr(), desc: '', amount: '', payMethod: 'cash' });
+                    setFinanceForm({ id: '', type: 'opex', date: getTodayDateStr(), desc: '', amount: '', payMethod: 'cash', category: OPEX_CATEGORIES[0], customCategory: '', note: '' });
                     setFinanceModalOpen(true);
                   }}
                   style={{ backgroundColor: 'var(--accent)' }}
@@ -2943,6 +3043,16 @@ ${banksText}`,
                       </strong>
                     </div>
                   </div>
+
+                  {(() => {
+                    const totalDisc = salesList.reduce((s, t) => s + Number(t.discount || 0), 0);
+                    return totalDisc > 0 ? (
+                      <div className="rounded-2xl px-3 py-2 bg-rose-500/10 border border-rose-500/30 text-[11px] flex justify-between">
+                        <span style={{ color: 'var(--text-muted)' }}>Total diskon diberikan (periode ini)</span>
+                        <strong className="text-rose-500">-{formatRp(totalDisc)}</strong>
+                      </div>
+                    ) : null;
+                  })()}
 
                   {/* Rekapan Buah Terlaris */}
                   <div style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }} className="border rounded-2xl p-3.5 space-y-2.5">
@@ -3033,7 +3143,7 @@ ${banksText}`,
                           </div>
 
                           <div style={{ borderColor: 'var(--border-color)' }} className="flex items-center justify-between text-[11px] pt-1 border-t">
-                            <span style={{ color: 'var(--text-muted)' }}>Total HPP: <b>{formatRp(t.costAmount)}</b></span>
+                            <span style={{ color: 'var(--text-muted)' }}>Total HPP: <b>{formatRp(t.costAmount)}</b>{Number(t.discount || 0) > 0 && <> • Diskon <b className="text-rose-500">-{formatRp(t.discount)}</b></>}</span>
                             <span className="text-teal-500 font-extrabold">Laba Kotor: +{formatRp(gp)}</span>
                           </div>
                         </div>
@@ -3056,7 +3166,15 @@ ${banksText}`,
                     </span>
                   </div>
                   <div className="space-y-2 text-xs">
-                    <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Pendapatan Penjualan</span><strong>{formatRp(pnlData.rev)}</strong></div>
+                    {pnlData.discount > 0 ? (
+                      <>
+                        <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Penjualan Kotor (sebelum diskon)</span><strong>{formatRp(pnlData.rev + pnlData.discount)}</strong></div>
+                        <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Diskon Penjualan</span><strong className="text-rose-500">-{formatRp(pnlData.discount)}</strong></div>
+                        <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Penjualan Bersih</span><strong>{formatRp(pnlData.rev)}</strong></div>
+                      </>
+                    ) : (
+                      <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Pendapatan Penjualan</span><strong>{formatRp(pnlData.rev)}</strong></div>
+                    )}
                     <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Harga Pokok Penjualan (HPP)</span><strong className="text-rose-500">-{formatRp(pnlData.hpp)}</strong></div>
                     <div style={{ borderColor: 'var(--border-color)' }} className="flex justify-between pt-1.5 border-t"><span className="font-bold">Laba Kotor</span><strong>{formatRp(pnlData.gross)}</strong></div>
                     <div className="flex justify-between"><span style={{ color: 'var(--text-muted)' }}>Biaya Operasional</span><strong className="text-rose-500">-{formatRp(pnlData.opex)}</strong></div>
@@ -3070,6 +3188,18 @@ ${banksText}`,
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+
+              {financeSubTab === 'pnl' && pnlData.opexRows.length > 0 && (
+                <div style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }} className="border rounded-2xl p-4 space-y-2 text-xs">
+                  <strong className="block text-xs font-extrabold">Rincian Biaya Operasional</strong>
+                  {pnlData.opexRows.map((r) => (
+                    <div key={r.name} className="flex justify-between gap-2">
+                      <span style={{ color: 'var(--text-muted)' }}>{r.name}</span>
+                      <strong className="text-rose-500 shrink-0">-{formatRp(r.amount)}</strong>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -3368,8 +3498,8 @@ ${banksText}`,
                     <input
                       required
                       type="number"
-                      step="0.01"
-                      placeholder="Stok (misal: 1.25)"
+                      step="0.001"
+                      placeholder="Stok (misal: 1.088)"
                       value={fruitForm.stock}
                       onChange={(e) => setFruitForm({ ...fruitForm, stock: e.target.value })}
                       style={{ backgroundColor: 'var(--bg-card-sub)' }}
@@ -3513,8 +3643,8 @@ ${banksText}`,
                         </select>
                         <input
                           type="number"
-                          step="0.01"
-                          min="0.01"
+                          step="0.001"
+                          min="0.001"
                           required
                           value={it.qty}
                           onChange={(e) => {
@@ -3549,7 +3679,7 @@ ${banksText}`,
                               type="button"
                               onClick={() => {
                                 const copy = [...bundleCatalogForm.items];
-                                copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.25).toFixed(2));
+                                copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.25).toFixed(3));
                                 setBundleCatalogForm({ ...bundleCatalogForm, items: copy });
                               }}
                               style={{ backgroundColor: 'var(--bg-card)' }}
@@ -3561,7 +3691,7 @@ ${banksText}`,
                               type="button"
                               onClick={() => {
                                 const copy = [...bundleCatalogForm.items];
-                                copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.5).toFixed(2));
+                                copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.5).toFixed(3));
                                 setBundleCatalogForm({ ...bundleCatalogForm, items: copy });
                               }}
                               style={{ backgroundColor: 'var(--bg-card)' }}
@@ -3706,7 +3836,7 @@ ${banksText}`,
                     )}
 
                     <div className="grid grid-cols-3 gap-1.5">
-                      <input type="number" step="0.01" required placeholder={`Qty (${r.unit || 'kg'})`} value={r.qty} onChange={(e) => { const c = [...bulkRows]; c[idx].qty = e.target.value; setBulkRows(c); }} style={{ backgroundColor: 'var(--bg-card)' }} className="px-2.5 py-1.5 rounded-xl font-bold outline-none" />
+                      <input type="number" step="0.001" required placeholder={`Qty (${r.unit || 'kg'})`} value={r.qty} onChange={(e) => { const c = [...bulkRows]; c[idx].qty = e.target.value; setBulkRows(c); }} style={{ backgroundColor: 'var(--bg-card)' }} className="px-2.5 py-1.5 rounded-xl font-bold outline-none" />
                       <input type="number" required placeholder="Harga Beli" value={r.buyPrice} onChange={(e) => { const c = [...bulkRows]; c[idx].buyPrice = e.target.value; setBulkRows(c); }} style={{ backgroundColor: 'var(--bg-card)' }} className="px-2.5 py-1.5 rounded-xl font-bold outline-none" />
                       <input type="number" placeholder="Harga Jual" value={r.sellPrice} onChange={(e) => { const c = [...bulkRows]; c[idx].sellPrice = e.target.value; setBulkRows(c); }} style={{ backgroundColor: 'var(--bg-card)' }} className="px-2.5 py-1.5 rounded-xl font-bold outline-none" />
                     </div>
@@ -3762,10 +3892,10 @@ ${banksText}`,
                     <label style={{ color: 'var(--text-muted)' }} className="font-bold block mb-1">Jumlah Keluar</label>
                     <input
                       type="number"
-                      step="0.01"
-                      min="0.01"
+                      step="0.001"
+                      min="0.001"
                       required
-                      placeholder="Misal: 0.35"
+                      placeholder="Misal: 1.088"
                       value={outStockForm.qty}
                       onChange={(e) => setOutStockForm({ ...outStockForm, qty: e.target.value })}
                       style={{ backgroundColor: 'var(--bg-card-sub)' }}
@@ -3929,8 +4059,8 @@ ${banksText}`,
                           </select>
                           <input
                             type="number"
-                            step="0.01"
-                            min="0.01"
+                            step="0.001"
+                            min="0.001"
                             required
                             value={it.qty}
                             onChange={(e) => {
@@ -3961,7 +4091,7 @@ ${banksText}`,
                                 type="button"
                                 onClick={() => {
                                   const copy = [...singleOrderItems];
-                                  copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.25).toFixed(2));
+                                  copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.25).toFixed(3));
                                   setSingleOrderItems(copy);
                                 }}
                                 style={{ backgroundColor: 'var(--bg-card)' }}
@@ -3973,7 +4103,7 @@ ${banksText}`,
                                 type="button"
                                 onClick={() => {
                                   const copy = [...singleOrderItems];
-                                  copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.5).toFixed(2));
+                                  copy[idx].qty = Number((Number(copy[idx].qty || 0) + 0.5).toFixed(3));
                                   setSingleOrderItems(copy);
                                 }}
                                 style={{ backgroundColor: 'var(--bg-card)' }}
@@ -3989,7 +4119,7 @@ ${banksText}`,
 
                     <div>
                       <label style={{ color: 'var(--text-muted)' }} className="text-[10px] font-bold block mb-1">Harga Jual Total (Kosongkan = Otomatis sesuai harga jual)</label>
-                      <input type="number" placeholder={`Otomatis: ${formatRp(orderCalc.finalSell)}`} value={orderCustomSell} onChange={(e) => setOrderCustomSell(e.target.value)} style={{ backgroundColor: 'var(--bg-card-sub)' }} className="w-full px-3 py-2.5 rounded-xl outline-none font-semibold" />
+                      <input type="number" placeholder={`Otomatis: ${formatRp(orderCalc.grossSell)}`} value={orderCustomSell} onChange={(e) => setOrderCustomSell(e.target.value)} style={{ backgroundColor: 'var(--bg-card-sub)' }} className="w-full px-3 py-2.5 rounded-xl outline-none font-semibold" />
                     </div>
                   </div>
                 ) : (
@@ -4082,7 +4212,7 @@ ${banksText}`,
                             <label style={{ color: 'var(--text-muted)' }} className="text-[10px] font-bold block mb-1">Harga Jual Final (Custom)</label>
                             <input
                               type="number"
-                              placeholder={`Otomatis: ${formatRp(orderCalc.finalSell)}`}
+                              placeholder={`Otomatis: ${formatRp(orderCalc.grossSell)}`}
                               value={orderCustomSell}
                               onChange={(e) => setOrderCustomSell(e.target.value)}
                               style={{ backgroundColor: 'var(--bg-card-sub)' }}
@@ -4094,6 +4224,50 @@ ${banksText}`,
                     )}
                   </div>
                 )}
+
+                <div>
+                  <label style={{ color: 'var(--text-muted)' }} className="text-[10px] font-bold block mb-1">Diskon Penjualan (Opsional)</label>
+                  <div className="flex items-center gap-1.5">
+                    <div style={{ backgroundColor: 'var(--bg-card-sub)' }} className="grid grid-cols-2 gap-1 p-1 rounded-xl w-24 shrink-0 font-extrabold">
+                      <button
+                        type="button"
+                        onClick={() => setOrderDiscountType('rp')}
+                        style={orderDiscountType === 'rp' ? { backgroundColor: 'var(--accent)', color: '#fff' } : {}}
+                        className="py-1.5 rounded-lg"
+                      >
+                        Rp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOrderDiscountType('pct')}
+                        style={orderDiscountType === 'pct' ? { backgroundColor: 'var(--accent)', color: '#fff' } : {}}
+                        className="py-1.5 rounded-lg"
+                      >
+                        %
+                      </button>
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step={orderDiscountType === 'pct' ? '0.1' : '1'}
+                      placeholder={orderDiscountType === 'pct' ? 'Contoh: 10 (persen)' : 'Contoh: 5000 (rupiah)'}
+                      value={orderDiscountValue}
+                      onChange={(e) => setOrderDiscountValue(e.target.value)}
+                      style={{ backgroundColor: 'var(--bg-card-sub)' }}
+                      className="flex-1 min-w-0 px-3 py-2.5 rounded-xl outline-none font-semibold"
+                    />
+                  </div>
+                  {orderCalc.discount > 0 && (
+                    <span className="text-[10px] text-rose-500 font-semibold block mt-1">
+                      Potongan {formatRp(orderCalc.discount)} dari {formatRp(orderCalc.grossSell)}
+                    </span>
+                  )}
+                  {orderCalc.finalSell < orderCalc.totalCost && orderCalc.totalCost > 0 && (
+                    <span className="text-[10px] text-amber-500 font-semibold block mt-0.5">
+                      Perhatian: harga jual di bawah modal (rugi {formatRp(orderCalc.totalCost - orderCalc.finalSell)})
+                    </span>
+                  )}
+                </div>
 
                 <div style={{ backgroundColor: 'var(--bg-card-sub)' }} className="p-3 rounded-xl flex justify-between">
                   <div><span className="text-[10px] block">Modal</span><strong>{formatRp(orderCalc.totalCost)}</strong></div>
@@ -4214,7 +4388,43 @@ ${banksText}`,
                     {financeForm.payMethod === 'inventory' && <option value="inventory">Modal Barang (Non-Tunai)</option>}
                   </select>
                 </div>
-                <input required placeholder="Keterangan" value={financeForm.desc} onChange={(e) => setFinanceForm({ ...financeForm, desc: e.target.value })} style={{ backgroundColor: 'var(--bg-card-sub)' }} className="w-full px-3 py-2.5 rounded-xl outline-none" />
+                {financeForm.type === 'opex' ? (
+                  <div className="space-y-2">
+                    <div>
+                      <label style={{ color: 'var(--text-muted)' }} className="text-[10px] font-bold block mb-1">Keperluan Biaya</label>
+                      <select
+                        value={financeForm.category}
+                        onChange={(e) => setFinanceForm({ ...financeForm, category: e.target.value })}
+                        style={{ backgroundColor: 'var(--bg-card-sub)' }}
+                        className="w-full px-3 py-2.5 rounded-xl outline-none font-semibold"
+                      >
+                        {opexCategoryOptions.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                        <option value="__custom">+ Ketik keperluan lain (manual)...</option>
+                      </select>
+                    </div>
+                    {financeForm.category === '__custom' && (
+                      <input
+                        required
+                        placeholder="Tulis keperluannya (misal: Servis timbangan)"
+                        value={financeForm.customCategory}
+                        onChange={(e) => setFinanceForm({ ...financeForm, customCategory: e.target.value })}
+                        style={{ backgroundColor: 'var(--bg-card-sub)' }}
+                        className="w-full px-3 py-2.5 rounded-xl outline-none"
+                      />
+                    )}
+                    <input
+                      placeholder="Keterangan tambahan (opsional)"
+                      value={financeForm.note}
+                      onChange={(e) => setFinanceForm({ ...financeForm, note: e.target.value })}
+                      style={{ backgroundColor: 'var(--bg-card-sub)' }}
+                      className="w-full px-3 py-2.5 rounded-xl outline-none"
+                    />
+                  </div>
+                ) : (
+                  <input required placeholder="Keterangan" value={financeForm.desc} onChange={(e) => setFinanceForm({ ...financeForm, desc: e.target.value })} style={{ backgroundColor: 'var(--bg-card-sub)' }} className="w-full px-3 py-2.5 rounded-xl outline-none" />
+                )}
                 <input type="number" required readOnly={financeAmountLocked} placeholder="Nominal (Rp)" value={financeForm.amount} onChange={(e) => setFinanceForm({ ...financeForm, amount: e.target.value })} style={{ backgroundColor: 'var(--bg-card-sub)', opacity: financeAmountLocked ? 0.6 : 1 }} className="w-full px-3 py-2.5 rounded-xl outline-none" />
                 {financeAmountLocked && (
                   <p style={{ color: 'var(--text-muted)' }} className="text-[10px] -mt-1.5">
